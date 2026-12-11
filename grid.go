@@ -1,14 +1,17 @@
 package dualgrid
 
+// Grid stores cells in column-major order.
 type Grid struct {
 	Width, Height int
 	Cells         []TileType
 }
 
+// NewGrid returns a zero-filled grid of the given dimensions.
 func NewGrid(width, height int) Grid {
 	return Grid{Width: width, Height: height, Cells: make([]TileType, width*height)}
 }
 
+// NewGridWithValue returns a grid of the given dimensions filled with value.
 func NewGridWithValue(width, height int, value TileType) Grid {
 	cells := make([]TileType, width*height)
 	if value != 0 {
@@ -19,18 +22,7 @@ func NewGridWithValue(width, height int, value TileType) Grid {
 	return Grid{Width: width, Height: height, Cells: cells}
 }
 
-// // Set sets the TileType at the given cell.
-// func (g *Grid) Set(x, y int, value TileType) {
-// 	g.Cells[x*g.Height+y] = value
-// }
-
-// // Get returns the TileType at the given cell.
-// func (g *Grid) Get(x, y int) TileType {
-// 	return g.Cells[x*g.Height+y]
-// }
-
-// FillRect fills a rectangle on the grid with the given value.
-// x, y is the top-left corner; w, h are width and height.
+// FillRect fills a rectangle whose top-left corner is x, y.
 func (g *Grid) FillRect(x, y, w, h int, value TileType) {
 	for dx := range w {
 		for dy := range h {
@@ -39,8 +31,7 @@ func (g *Grid) FillRect(x, y, w, h int, value TileType) {
 	}
 }
 
-// OutlineRect draws the border of a rectangle on the grid with the given value.
-// x, y is the top-left corner; w, h are width and height.
+// OutlineRect draws the border of a rectangle whose top-left corner is x, y.
 func (g *Grid) OutlineRect(x, y, w, h int, value TileType) {
 	for dx := range w {
 		g.Cells[(x+dx)*g.Height+y] = value

@@ -12,35 +12,29 @@ type Camera struct {
 	Scale         float64
 	Width, Height int
 	dragX, dragY  int
-	Draging       bool
 }
 
-func NewCamera(Scale float64, Width, Height int) Camera {
+func NewCamera(scale float64, width, height int) Camera {
 	return Camera{
-		Scale:  Scale,
-		Width:  Width,
-		Height: Height,
+		Scale:  scale,
+		Width:  width,
+		Height: height,
 	}
 }
 
 func (c *Camera) Update() {
-	// Pan
 	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonMiddle) {
 		c.dragX, c.dragY = ebiten.CursorPosition()
 	}
 	if ebiten.IsMouseButtonPressed(ebiten.MouseButtonMiddle) {
 		newX, newY := ebiten.CursorPosition()
-		if newX == c.dragX && newY == c.dragY {
-			c.Draging = false
-		} else {
+		if newX != c.dragX || newY != c.dragY {
 			c.X -= float64(newX - c.dragX)
 			c.Y -= float64(newY - c.dragY)
 			c.dragX, c.dragY = newX, newY
-			c.Draging = true
 		}
 	}
 
-	// Scale
 	if inpututil.IsKeyJustPressed(ebiten.KeyPageUp) {
 		c.SetScale(math.Min(c.Scale+1, 4))
 	}
@@ -81,8 +75,4 @@ func (c Camera) ApplyTransforms(opts *ebiten.DrawImageOptions, worldX, worldY fl
 	opts.GeoM.Translate(worldX-c.X/c.Scale, worldY-c.Y/c.Scale)
 	opts.GeoM.Scale(c.Scale, c.Scale)
 	opts.GeoM.Translate(float64(c.Width)/2, float64(c.Height)/2)
-}
-
-func (c Camera) GetCursorWorldCoords() (float64, float64) {
-	return c.ScreenToWorld(ebiten.CursorPosition())
 }

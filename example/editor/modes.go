@@ -2,124 +2,67 @@ package main
 
 import (
 	"image"
-	"image/color"
+	"image/draw"
 	"log"
 
 	dualgrid "github.com/davemane42/EbitenDualGrid"
-	assets "github.com/davemane42/EbitenDualGrid/example/assets"
-	"github.com/hajimehoshi/ebiten/v2"
+	assets "github.com/davemane42/EbitenDualGrid/example/internal/assets"
 )
 
 type Mode interface {
 	GetName() string
-	Setup() dualgrid.DualGrid
+	Setup() *dualgrid.DualGrid
 }
 
-var modes = []Mode{DungeonMode{}, NatureMode{}}
+var modes = []Mode{DungeonMode{}, ForestMode{}, CaveMode{}}
 
-type DungeonMode struct{}
-
-func (DungeonMode) GetName() string { return "Dungeon" }
-
-func (DungeonMode) Setup() dualgrid.DualGrid {
-	dg := dualgrid.NewDualGrid(16, 16, tileSize, 2)
-	dg.WorldGrid.FillRect(4, 4, 8, 8, 0)  // main room
-	dg.WorldGrid.FillRect(4, 4, 8, 1, 1)  // main room wall
-	dg.WorldGrid.FillRect(6, 2, 4, 12, 0) // vertical corridor
-	dg.WorldGrid.FillRect(6, 2, 4, 1, 1)  // vertical corridor wall
-	dg.WorldGrid.FillRect(2, 6, 12, 4, 0) // horizontal corridor
-	dg.WorldGrid.FillRect(2, 6, 2, 1, 1)  // horizontal corridor left wall
-	dg.WorldGrid.FillRect(12, 6, 2, 1, 1) // horizontal corridor right wall
-
-	floorMat, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["floor"], dualgrid.VariantMap{})
+func mustTilemapMaterial(
+	name string,
+	sheet image.Image,
+	variants dualgrid.VariantSource,
+	options ...dualgrid.MaterialOption,
+) dualgrid.Material {
+	material, err := dualgrid.NewMaterialFromTilemap(tileSize, sheet, variants, options...)
 	if err != nil {
 		log.Fatal(err)
 	}
-	wallMat, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["wall"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	topWallMat, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["topWall"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	dg.AddMaterial(floorMat)
-	dg.AddMaterial(wallMat)
-	dg.AddMaterial(topWallMat)
-
-	materialsColors = []color.Color{
-		color.RGBA{139, 155, 180, 255}, // Gray
-		color.RGBA{115, 62, 57, 255},   // Brown
-		color.RGBA{254, 174, 52, 255},  // Orange
-	}
-	return dg
+	material.Name = name
+	return material
 }
 
-type NatureMode struct{}
+func mustMaskMaterial(
+	name string,
+	texture, mask image.Image,
+	variants dualgrid.VariantSource,
+) dualgrid.Material {
+	material, err := dualgrid.NewMaterialFromMask(tileSize, texture, mask, variants)
+	if err != nil {
+		log.Fatal(err)
+	}
+	material.Name = name
+	return material
+}
 
-func (NatureMode) GetName() string { return "Nature" }
+func newVoidMaterial(name string) dualgrid.Material {
+	texture := image.NewRGBA(image.Rect(0, 0, tileSize, tileSize))
+	draw.Draw(texture, texture.Bounds(), image.NewUniform(voidColor), image.Point{}, draw.Src)
+	material := mustMaskMaterial(name, texture, assets.Images["basic-mask"], nil)
+	material.CellOverlay = true
+	return material
+}
 
-func (NatureMode) Setup() dualgrid.DualGrid {
-	mats := make([]*ebiten.Image, assets.Images["materialTypes"].Bounds().Dx()/tileSize)
-	for i := range mats {
-		mats[i] = assets.Images["materialTypes"].SubImage(image.Rect(i*tileSize, 0, i*tileSize+tileSize, tileSize)).(*ebiten.Image)
-	}
+func fillRoomLayout(
+	dg *dualgrid.DualGrid,
+	floorType, surroundType, wallType dualgrid.TileType,
+) {
+	dg.DefaultMaterial = wallType
+	dg.WorldGrid = dualgrid.NewGridWithValue(16, 16, wallType)
 
-	dg := dualgrid.NewDualGrid(16, 16, tileSize, 3)
+	dg.WorldGrid.FillRect(3, 3, 10, 10, surroundType) // main room
+	dg.WorldGrid.FillRect(5, 1, 6, 14, surroundType)  // vertical corridor
+	dg.WorldGrid.FillRect(1, 5, 14, 6, surroundType)  // horizontal corridor
 
-	rockMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[0], assets.Images["rockMask"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	dirtMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[1], assets.Images["rockMask"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	darkGrassMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[2], assets.Images["grassMask"], dualgrid.VariantRows{
-		4: {dualgrid.RightEdge, dualgrid.BottomEdge, dualgrid.TopEdge, dualgrid.LeftEdge},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	grassMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[3], assets.Images["softMask"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	greenGrass, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	grassFlat, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grass_flat"], dualgrid.VariantMap{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	grassTall, err := dualgrid.NewMaterialFromTilemap(
-		tileSize,
-		assets.Images["grass_tall"],
-		dualgrid.VariantMap{},
-		dualgrid.WithCellSize(tileSize, 2*tileSize),
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	dg.AddMaterial(rockMat)
-	dg.AddMaterial(dirtMat)
-	dg.AddMaterial(darkGrassMat)
-	dg.AddMaterial(grassMat)
-	dg.AddMaterial(greenGrass)
-	dg.AddMaterial(grassFlat)
-	dg.AddMaterial(grassTall)
-
-	materialsColors = []color.Color{
-		color.RGBA{139, 155, 180, 255}, // Gray
-		color.RGBA{115, 62, 57, 255},   // Brown
-		color.RGBA{38, 92, 66, 255},    // Dark Green
-		color.RGBA{62, 137, 72, 255},   // Green
-		color.RGBA{254, 174, 52, 255},  // Orange
-		color.RGBA{106, 190, 48, 255},  // Flat Grass
-		color.RGBA{167, 199, 112, 255}, // Tall Grass
-	}
-	return dg
+	dg.WorldGrid.FillRect(4, 4, 8, 8, floorType)  // main room
+	dg.WorldGrid.FillRect(6, 2, 4, 12, floorType) // vertical corridor
+	dg.WorldGrid.FillRect(2, 6, 12, 4, floorType) // horizontal corridor
 }

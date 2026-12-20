@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "image": "cryptTallWall1.png",
+  "tileSize": 16,
+  "cellWidth": 16,
+  "cellHeight": 32,
+  "originX": 8,
+  "originY": 32,
+  "variants": []
+}

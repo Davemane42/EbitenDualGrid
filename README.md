@@ -1,14 +1,24 @@
 # EbitenDualGrid
 
-Dual-grid autotiling for Go games built with [Ebiten](https://ebitengine.org/). It turns a grid of logical cells into connected terrain, walls, and other tile-based artwork without requiring a sprite for every large-grid tile combination.
+Dual-grid autotiling for Go games. The root package is an engine-neutral,
+pure-Go core for logical grids, materials, variants, clipping, `AutoCap`,
+`CellOverlay`, and versioned dirty tracking. An Ebiten adapter renders the core
+through Ebiten's GPU path, and an optional standard-library image renderer
+supports headless previews and exports.
 
 <img src="./example/example.png" alt="Dual-grid tiles rendered in the example editor" width="300px"/>
 
 ## Features
 
-- Odd shaped tile support (usefull for tall wall)
+- Pure-Go core with no Ebiten imports in `github.com/davemane42/EbitenDualGrid`.
+- Ebiten adapter in `github.com/davemane42/EbitenDualGrid/ebiten` preserving
+  chunk caching, `DrawTriangles` rendering, and debug borders.
+- Optional `*image.RGBA` CPU renderer in
+  `github.com/davemane42/EbitenDualGrid/image` for headless previews/tests.
+- Square and oversized artwork, including upward and downward overhang.
+- Cell overlays, automatic wall caps, and deterministic texture variants.
 - Viewport rendering for scrolling cameras.
-- Versioned save/load for grid data and material names.
+- Compressed versioned save/load for grid data and material names.
 
 Tested with Ebiten v2.8+.
 
@@ -19,12 +29,20 @@ go get github.com/davemane42/EbitenDualGrid
 ```
 
 ```go
-import dualgrid "github.com/davemane42/EbitenDualGrid"
+import (
+    dualgrid "github.com/davemane42/EbitenDualGrid"
+    ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
+)
 ```
 
 ## Quick start
 
-A tilemap material uses a 4×4 sheet containing the 16 dual-grid shapes. This example accepts that sheet as `tilemap`, creates one ground layer, and edits a cell:
+A tilemap material uses a 4×4 sheet containing the 16 dual-grid shapes. Material
+constructors accept standard `image.Image` artwork (`*ebiten.Image` also
+implements `image.Image`, but pixel reads are only valid inside the Ebiten game
+loop, so prefer standard images when constructing materials during setup).
+`Material.Texture` stores a canonical horizontal strip of premultiplied-alpha
+`*image.RGBA` slots.
 
 ```go
 package main
@@ -33,16 +51,18 @@ import (
     "image"
 
     dualgrid "github.com/davemane42/EbitenDualGrid"
+    ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
     "github.com/hajimehoshi/ebiten/v2"
 )
 
 const tileSize = 16
 
 type Game struct {
-    grid dualgrid.DualGrid
+    grid     *dualgrid.DualGrid
+    renderer *ebitenrender.Renderer
 }
 
-func newGame(tilemap *ebiten.Image) (*Game, error) {
+func newGame(tilemap image.Image) (*Game, error) {
     dg := dualgrid.NewDualGrid(20, 15, tileSize, 0)
 
     ground, err := dualgrid.NewMaterialFromTilemap(tileSize, tilemap, nil)
@@ -54,19 +74,89 @@ func newGame(tilemap *ebiten.Image) (*Game, error) {
 
     dg.SetCell(3, 3, groundType)
     dg.MarkRegionDirty(3, 3, 1, 1)
-    return &Game{grid: dg}, nil
+    return &Game{
+        grid:     dg,
+        renderer: ebitenrender.NewRenderer(dg),
+    }, nil
 }
 
 func (g *Game) Draw(screen *ebiten.Image) {
-    width := (g.grid.WorldGrid.Width + 1) * g.grid.TileSize
-    height := (g.grid.WorldGrid.Height + 1) * g.grid.TileSize
-    g.grid.DrawTo(screen, image.Rect(0, 0, width, height), nil)
+    worldView := g.grid.WorldBounds()
+    g.renderer.Draw(screen, worldView, nil)
 }
 ```
 
-`SetCell` changes map data but does not refresh the rendered image. Call `MarkRegionDirty` after edits, or `MarkDirty` after bulk changes. Use `DrawDebugTo` with the same viewport and draw options to inspect cell and chunk boundaries.
+`SetCell` changes map data but does not refresh rendered content. Call
+`MarkRegionDirty` after edits, or `MarkDirty` after bulk changes. Use
+`renderer.DrawDebug` with the same viewport and draw options to inspect cell and
+chunk boundaries. A renderer is bound to one grid and owns its Ebiten texture and
+chunk image caches; call `Close` when replacing a grid or tearing down a scene.
 
-See [example/simple](example/simple/main.go) for a complete program, including `Update`, `Layout`, image loading, and `ebiten.RunGame`.
+Core queries are available without Ebiten: `WorldBounds`, `ChunkRange`,
+`ChunkBounds`, `AppendChunkQuads`, `AppendDebugRects`, and `ChunkVersion`.
+Adapters translate the core `Quad`/`DebugRect` output into framework draw calls.
+
+For headless rendering with standard Go images:
+
+```go
+import cpurender "github.com/davemane42/EbitenDualGrid/image"
+
+renderer := cpurender.NewRenderer(dg)
+rgba := renderer.RenderWorld() // *image.RGBA, 1:1 world pixels
+renderer.Draw(dst, worldView)  // composite into an existing *image.RGBA
+```
+
+See [example/simple](example/simple/main.go) for a complete program, including
+`Update`, `Layout`, image loading, and `ebiten.RunGame`.
+
+## Editor sidecar metadata
+
+The texture editor and CLI write a `.autotile.json` sidecar beside exported
+`4×N` sheets. The library defines the shared v1 format and can load it directly
+into a runtime material:
+
+```go
+import (
+    "image/png"
+    "os"
+
+    dualgrid "github.com/davemane42/EbitenDualGrid"
+)
+
+func loadMaterial(sheetPath, sidecarPath string) (dualgrid.Material, error) {
+    sidecar, err := dualgrid.LoadSidecar(sidecarPath)
+    if err != nil {
+        return dualgrid.Material{}, err
+    }
+    file, err := os.Open(sheetPath)
+    if err != nil {
+        return dualgrid.Material{}, err
+    }
+    defer file.Close()
+    sheet, err := png.Decode(file)
+    if err != nil {
+        return dualgrid.Material{}, err
+    }
+    return dualgrid.NewMaterialFromSidecar(sidecar, sheet)
+}
+```
+
+For the common case, `LoadMaterialFromSidecar` loads and validates the sidecar
+and decodes the sibling PNG named by `Sidecar.Image`:
+
+```go
+material, err := dualgrid.LoadMaterialFromSidecar(sidecarPath, "")
+// Or pass an explicit sheet path:
+material, err = dualgrid.LoadMaterialFromSidecar(sidecarPath, sheetPath)
+```
+
+`Sidecar` and `SidecarVariant` hold the JSON schema (`Version`, `Image`,
+geometry, origin, and variant assignments). Helpers include `ParseSidecar`,
+`EncodeSidecar`, `LoadSidecar`, `LoadMaterialFromSidecar`, `WriteSidecar`,
+`BuildSidecarFromSheet`, `BuildSidecarFromVariants`, and
+`NewMaterialFromSidecar`/`Sidecar.NewMaterial`. Variant `name` fields are
+optional metadata and do not affect runtime selection. `dualgrid.ParseShape`
+resolves stable shape names such as `"right_edge"`.
 
 ## Examples
 
@@ -80,9 +170,17 @@ go run ./example/editor
 # Large generated island with camera movement and debug rendering
 go run ./example/perlin
 
-# Rendering and allocation benchmark
-go run ./example/benchmark
+# Rendering and allocation benchmark (Ebiten by default)
+go run ./example/internal/benchmark
+
+# Headless CPU renderer benchmark
+go run ./example/internal/benchmark -renderer cpu
+
+# Quick run with fewer iterations per phase
+go run ./example/internal/benchmark -renderer cpu -frames 20
 ```
+
+The editor provides Dungeon, Forest, and Cave modes in separate files. Cave layers are rock, dirt, rock wall (`rockTallWall3.png`), and void. The editor displays numbered material previews in a bottom-center hotbar with the selected material name directly above it. Preview shapes are configurable per hotbar slot through `hotbarPreviewShapes`; slots default to `Full`, and the Dungeon and Cave tall-wall slots use `TopEdge`. The editor centers its `Action [Key]` control legend at the top. Use number keys for material selection, middle-mouse for panning, and the mouse wheel for zooming. It keeps `W` for the world-grid overlay, `S` for saving, `G` for cell/chunk debug borders, `C` for corner values, and `M` for computed material strips and variants. The editor and Perlin example share the camera package in `example/internal/camera`; Perlin also centers its controls at the top and uses WASD/middle-mouse panning plus wheel zooming.
 
 ## More documentation
 

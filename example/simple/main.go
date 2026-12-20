@@ -5,7 +5,8 @@ import (
 	"log"
 
 	dualgrid "github.com/davemane42/EbitenDualGrid"
-	assets "github.com/davemane42/EbitenDualGrid/example/assets"
+	ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
+	assets "github.com/davemane42/EbitenDualGrid/example/internal/assets"
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
@@ -25,24 +26,20 @@ const (
 )
 
 type Game struct {
-	dualGrid dualgrid.DualGrid
+	dualGrid *dualgrid.DualGrid
+	renderer *ebitenrender.Renderer
 }
 
 func NewGame() *Game {
 	dg := dualgrid.NewDualGrid(gridWidth, gridHeight, tileSize, MatGrass)
 
-	mats := make([]*ebiten.Image, assets.Images["materialTypes"].Bounds().Dx()/tileSize)
-	for i := range mats {
-		mats[i] = assets.Images["materialTypes"].SubImage(
-			image.Rect(i*tileSize, 0, i*tileSize+tileSize, tileSize),
-		).(*ebiten.Image)
-	}
+	mats := assets.TileStrip("materialTypes", tileSize)
 
-	rockMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[0], assets.Images["rockMask"], dualgrid.VariantMap{})
+	rockMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[0], assets.Images["rockMask"], nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	dirtMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[1], assets.Images["rockMask"], dualgrid.VariantMap{})
+	dirtMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[1], assets.Images["rockMask"], nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -53,12 +50,12 @@ func NewGame() *Game {
 	if err != nil {
 		log.Fatal(err)
 	}
-	grassMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[3], assets.Images["softMask"], dualgrid.VariantMap{})
+	grassMat, err := dualgrid.NewMaterialFromMask(tileSize, mats[3], assets.Images["softMask"], nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	greenGrass, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], dualgrid.VariantMap{})
+	greenGrass, err := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -84,14 +81,14 @@ func NewGame() *Game {
 		}
 	}
 
-	return &Game{dualGrid: dg}
+	return &Game{dualGrid: dg, renderer: ebitenrender.NewRenderer(dg)}
 }
 
 func (g *Game) Update() error { return nil }
 
 func (g *Game) Draw(screen *ebiten.Image) {
 	worldView := image.Rect(0, 0, screenWidth, screenHeight)
-	g.dualGrid.DrawTo(screen, worldView, nil)
+	g.renderer.Draw(screen, worldView, nil)
 }
 
 func (g *Game) Layout(_, _ int) (int, int) {

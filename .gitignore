@@ -1,4 +1,5 @@
 /.claude
 /.vscode
 **/*.bin
-example/benchmark/*.txt
+example/internal/benchmark/*.txt
+/todo.md

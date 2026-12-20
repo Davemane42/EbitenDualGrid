@@ -1,11 +1,15 @@
 package main
 
 import (
+	"image"
 	"image/color"
+	"image/draw"
 	"log"
 
 	dualgrid "github.com/davemane42/EbitenDualGrid"
-	assets "github.com/davemane42/EbitenDualGrid/example/assets"
+	ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
+	assets "github.com/davemane42/EbitenDualGrid/example/internal/assets"
+	"github.com/davemane42/EbitenDualGrid/example/internal/camera"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
@@ -46,14 +50,15 @@ var biomes = []biome{
 }
 
 type game struct {
-	dualGrid  dualgrid.DualGrid
-	camera    camera
+	dualGrid  *dualgrid.DualGrid
+	renderer  *ebitenrender.Renderer
+	camera    camera.Camera
 	showDebug bool
 }
 
 func newGame() *game {
 	dg := dualgrid.NewDualGrid(worldWidth, worldHeight, tileSize, materialWater)
-	addBiomeMaterials(&dg)
+	addBiomeMaterials(dg)
 
 	noise := newPerlinNoise(noiseSeed)
 	for x := range worldWidth {
@@ -63,22 +68,28 @@ func newGame() *game {
 	}
 	dg.MarkDirty()
 
-	cam := newCamera(1, screenWidth, screenHeight)
+	cam := camera.New(1, screenWidth, screenHeight)
+	cam.WASD = true
+	cam.ClampToWorld = true
+	cam.SetWorldSize(worldWidth*tileSize, worldHeight*tileSize)
 	cam.LookAt(float64(worldWidth*tileSize)/2, float64(worldHeight*tileSize)/2)
-	return &game{dualGrid: dg, camera: cam}
+	return &game{
+		dualGrid: dg,
+		renderer: ebitenrender.NewRenderer(dg),
+		camera:   cam,
+	}
 }
 
 func addBiomeMaterials(dg *dualgrid.DualGrid) {
 	for _, biome := range biomes {
-		texture := ebiten.NewImage(tileSize, tileSize)
-		texture.Fill(biome.color)
+		texture := image.NewRGBA(image.Rect(0, 0, tileSize, tileSize))
+		draw.Draw(texture, texture.Bounds(), image.NewUniform(biome.color), image.Point{}, draw.Src)
 		material, err := dualgrid.NewMaterialFromMask(
 			tileSize,
 			texture,
 			assets.Images["softMask"],
-			dualgrid.VariantMap{},
+			nil,
 		)
-		texture.Deallocate()
 		if err != nil {
 			log.Fatalf("create %s material: %v", biome.name, err)
 		}
@@ -130,22 +141,27 @@ func (g *game) Update() error {
 
 func (g *game) Draw(screen *ebiten.Image) {
 	screen.Fill(color.RGBA{R: 15, G: 20, B: 30, A: 255})
-	worldView := g.camera.worldView()
+	worldView := g.camera.WorldView()
 	opts := &ebiten.DrawImageOptions{}
 	g.camera.ApplyTransforms(opts, 0, 0)
-	g.dualGrid.DrawTo(screen, worldView, opts)
+	g.renderer.Draw(screen, worldView, opts)
 	if g.showDebug {
-		g.dualGrid.DrawDebugTo(screen, worldView, opts)
+		g.renderer.DrawDebug(screen, worldView, opts)
 	}
-	ebitenutil.DebugPrint(screen, "WASD / arrows / middle mouse: pan   Wheel / PageUp/PageDown: zoom   G: debug")
+	controls := "Pan [WASD/MMB]  Zoom [Wheel]  Debug [G]"
+	x := max(0, (screen.Bounds().Dx()-len(controls)*6)/2)
+	ebitenutil.DebugPrintAt(screen, controls, x, 8)
 }
 
-func (g *game) Layout(_, _ int) (int, int) {
-	return screenWidth, screenHeight
+func (g *game) Layout(outsideWidth, outsideHeight int) (int, int) {
+	g.camera.Width = outsideWidth
+	g.camera.Height = outsideHeight
+	return outsideWidth, outsideHeight
 }
 
 func main() {
 	ebiten.SetWindowSize(screenWidth, screenHeight)
+	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetWindowTitle("DualGrid - 512x512 Perlin Island")
 	if err := ebiten.RunGame(newGame()); err != nil {
 		log.Fatal(err)

@@ -1,42 +1,35 @@
 package dualgrid
 
-import (
-	"bytes"
-	"encoding/gob"
-	"fmt"
-
-	"github.com/hajimehoshi/ebiten/v2"
-)
+import "image"
 
 // TileType identifies a layer by its index in DualGrid.Layers.
 // The value 0 is always the lowest-priority (bottom) layer.
 type TileType uint8
 
-// DualGrid stores a logical grid, its material layers, and the render cache.
+// DualGrid stores a logical grid, its material layers, and render-plan dirty
+// versions. Rendering caches and resources are owned by adapters.
 type DualGrid struct {
 	TileSize        int
 	DefaultMaterial TileType
 	WorldGrid       Grid
 	Layers          []Material
-	chunks          map[chunkPosition]*renderChunk
-	chunkPool       []*ebiten.Image
-	chunkTileSize   int
-	chunkOverhang   int
-	materialNames   map[string]TileType
-	vertices        [][]ebiten.Vertex
-	indices         [][]uint16
+
+	materialNames  map[string]TileType
+	versionBase    uint64
+	versionCounter uint64
+	chunkVersions  map[image.Point]uint64
 }
 
 // NewDualGrid returns a grid filled with defaultMaterial, also used for out-of-bounds corners.
-func NewDualGrid(width, height, tileSize int, defaultMaterial TileType) DualGrid {
-	return DualGrid{
+func NewDualGrid(width, height, tileSize int, defaultMaterial TileType) *DualGrid {
+	return &DualGrid{
 		Layers:          []Material{},
 		DefaultMaterial: defaultMaterial,
 		TileSize:        tileSize,
 		WorldGrid:       NewGridWithValue(width, height, defaultMaterial),
-		chunks:          map[chunkPosition]*renderChunk{},
-		chunkPool:       []*ebiten.Image{},
-		chunkTileSize:   tileSize,
+		versionBase:     1,
+		versionCounter:  1,
+		chunkVersions:   make(map[image.Point]uint64),
 	}
 }
 
@@ -51,18 +44,43 @@ func (dg *DualGrid) GetCell(x, y int) TileType {
 	return dg.WorldGrid.Cells[x*dg.WorldGrid.Height+y]
 }
 
-// MarkDirty invalidates every loaded chunk. Call it after bulk modifications to WorldGrid.
-func (dg *DualGrid) MarkDirty() {
-	for _, chunk := range dg.chunks {
-		chunk.isDirty = true
+func (dg *DualGrid) ensureVersionState() {
+	if dg.versionCounter == 0 {
+		dg.versionCounter = 1
+		dg.versionBase = 1
 	}
 }
 
-// MarkRegionDirty invalidates loaded chunks affected by a logical tile region.
+// ChunkVersion returns the current render version for a chunk. Caches can
+// compare this value with the version they last built instead of consuming
+// shared dirty state.
+func (dg *DualGrid) ChunkVersion(pos image.Point) uint64 {
+	dg.ensureVersionState()
+	if version, ok := dg.chunkVersions[pos]; ok {
+		return version
+	}
+	return dg.versionBase
+}
+
+// MarkDirty invalidates every loaded chunk. Call it after bulk modifications to WorldGrid.
+func (dg *DualGrid) MarkDirty() {
+	dg.ensureVersionState()
+	dg.versionCounter++
+	dg.versionBase = dg.versionCounter
+	clear(dg.chunkVersions)
+}
+
+// MarkRegionDirty invalidates chunks affected by a logical tile region.
 // The region expands by one dual tile on the right and bottom for corner overlap.
 func (dg *DualGrid) MarkRegionDirty(tileX, tileY, tileW, tileH int) {
 	if tileW <= 0 || tileH <= 0 {
 		return
+	}
+	dg.ensureVersionState()
+	dg.versionCounter++
+	version := dg.versionCounter
+	if dg.chunkVersions == nil {
+		dg.chunkVersions = make(map[image.Point]uint64)
 	}
 	minChunkX := floorDiv(tileX, chunkTileCount)
 	maxChunkX := floorDiv(tileX+tileW, chunkTileCount)
@@ -70,10 +88,7 @@ func (dg *DualGrid) MarkRegionDirty(tileX, tileY, tileW, tileH int) {
 	maxChunkY := floorDiv(tileY+tileH, chunkTileCount)
 	for chunkY := minChunkY; chunkY <= maxChunkY; chunkY++ {
 		for chunkX := minChunkX; chunkX <= maxChunkX; chunkX++ {
-			pos := chunkPosition{x: chunkX, y: chunkY}
-			if chunk := dg.chunks[pos]; chunk != nil {
-				chunk.isDirty = true
-			}
+			dg.chunkVersions[image.Pt(chunkX, chunkY)] = version
 		}
 	}
 }
@@ -83,87 +98,12 @@ func (dg *DualGrid) InBounds(x, y int) bool {
 	return x >= 0 && y >= 0 && x < dg.WorldGrid.Width && y < dg.WorldGrid.Height
 }
 
-// SerializationVersion is the version written by Marshal and required by Unmarshal.
-const SerializationVersion uint8 = 2
-
-type serializedGrid struct {
-	Version         uint8
-	TileSize        int
-	DefaultMaterial TileType
-	MaterialNames   []string
-	Grid            Grid
-}
-
-// Marshal encodes the grid dimensions, cells, and material names.
-func (dg *DualGrid) Marshal() ([]byte, error) {
-	state := serializedGrid{
-		Version:         SerializationVersion,
-		TileSize:        dg.TileSize,
-		DefaultMaterial: dg.DefaultMaterial,
-		MaterialNames:   dg.GetMaterialNames(),
-		Grid:            dg.WorldGrid,
-	}
-	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(state); err != nil {
-		return nil, fmt.Errorf("encode dual grid: %w", err)
-	}
-	return data.Bytes(), nil
-}
-
-// Unmarshal decodes data produced by Marshal. Material layers are restored with
-// names but without textures, which callers can restore by name.
-func Unmarshal(data []byte) (*DualGrid, error) {
-	var state serializedGrid
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&state); err != nil {
-		return nil, fmt.Errorf("decode dual grid: %w", err)
-	}
-	if state.Version != SerializationVersion {
-		return nil, fmt.Errorf("unsupported serialization version %d (want %d)", state.Version, SerializationVersion)
-	}
-	if !hasValidCellCount(state.Grid) {
-		return nil, fmt.Errorf(
-			"invalid grid dimensions %dx%d for %d cells",
-			state.Grid.Width,
-			state.Grid.Height,
-			len(state.Grid.Cells),
-		)
-	}
-
-	dg := NewDualGrid(
-		state.Grid.Width,
-		state.Grid.Height,
-		state.TileSize,
-		state.DefaultMaterial,
-	)
-	copy(dg.WorldGrid.Cells, state.Grid.Cells)
-	dg.Layers = make([]Material, len(state.MaterialNames))
-	dg.materialNames = make(map[string]TileType, len(state.MaterialNames))
-	for i, name := range state.MaterialNames {
-		dg.Layers[i].Name = name
-		if name != "" {
-			dg.materialNames[name] = TileType(i)
-		}
-	}
-	return &dg, nil
-}
-
-func hasValidCellCount(grid Grid) bool {
-	if grid.Width < 0 || grid.Height < 0 {
-		return false
-	}
-	if grid.Width == 0 || grid.Height == 0 {
-		return len(grid.Cells) == 0
-	}
-	// Division checks width*height without overflowing int.
-	return len(grid.Cells)%grid.Width == 0 && len(grid.Cells)/grid.Width == grid.Height
-}
-
-// AddMaterial appends a layer for m and returns its index. When m.Name is
-// non-empty the material name is registered so GetMaterialType/HasMaterialName
-// can resolve it. Adding a material whose name already exists replaces the
-// existing layer's material and returns the existing index.
+// AddMaterial normalizes m, appends it as a layer, and returns its index. When
+// m.Name is non-empty the material name is registered so GetMaterialType and
+// GetMaterial can resolve it. Adding a material whose name already exists
+// replaces the existing layer's material and returns the existing index.
 func (dg *DualGrid) AddMaterial(m Material) TileType {
-	m = m.normalized(dg.TileSize)
+	m.normalize(dg.TileSize)
 	if m.Name != "" {
 		if idx, ok := dg.materialNames[m.Name]; ok {
 			dg.Layers[idx] = m
@@ -171,22 +111,16 @@ func (dg *DualGrid) AddMaterial(m Material) TileType {
 			return idx
 		}
 	}
-	dg.Layers = append(dg.Layers, m)
-	idx := TileType(len(dg.Layers) - 1)
+	idx := TileType(len(dg.Layers))
 	if m.Name != "" {
 		if dg.materialNames == nil {
 			dg.materialNames = make(map[string]TileType)
 		}
 		dg.materialNames[m.Name] = idx
 	}
+	dg.Layers = append(dg.Layers, m)
 	dg.MarkDirty()
 	return idx
-}
-
-// HasMaterialName reports whether name identifies a material layer.
-func (dg *DualGrid) HasMaterialName(name string) bool {
-	_, ok := dg.materialNames[name]
-	return ok
 }
 
 // GetMaterialType resolves a material name to its layer index.
@@ -202,13 +136,4 @@ func (dg *DualGrid) GetMaterial(name string) (Material, bool) {
 		return Material{}, false
 	}
 	return dg.Layers[idx], true
-}
-
-// GetMaterialNames returns layer names in rendering order.
-func (dg *DualGrid) GetMaterialNames() []string {
-	names := make([]string, len(dg.Layers))
-	for i, m := range dg.Layers {
-		names[i] = m.Name
-	}
-	return names
 }

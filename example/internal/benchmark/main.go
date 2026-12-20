@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
@@ -9,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	dualgrid "github.com/davemane42/EbitenDualGrid"
-	assets "github.com/davemane42/EbitenDualGrid/example/assets"
+	ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
+	assets "github.com/davemane42/EbitenDualGrid/example/internal/assets"
+	cpurender "github.com/davemane42/EbitenDualGrid/image"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
@@ -26,13 +30,15 @@ const (
 	screenH    = 480
 
 	warmupFrames = 10
-	benchFrames  = 200
 )
 
-// totalExpectedFrames is the estimated total Update() calls for the full benchmark.
-// warmup(10) + baseline(200) + 9 per-frame phases(9*200) + 3 batch phases(3)
-// + 3 material phases(3) + 4 scale sizes * (1 setup + 200 drawto + 200 view)
-const totalExpectedFrames = warmupFrames + benchFrames + 9*benchFrames + 3 + 3 + 4*(1+2*benchFrames)
+// benchFrames is configurable with -frames; the default matches the historical
+// 200-frame measurements.
+var benchFrames = 200
+
+// totalExpectedFrames is the estimated total Update()/step calls for the full
+// benchmark. It is computed in main after parsing -frames.
+var totalExpectedFrames int
 
 const (
 	MatRock      dualgrid.TileType = 0
@@ -44,12 +50,249 @@ const (
 
 var out io.Writer
 
-var matTextures []*ebiten.Image
+var matTextures []image.Image
+
+type benchBackend interface {
+	Name() string
+	NewRenderer(dg *dualgrid.DualGrid) benchRenderer
+	NewTarget(width, height int) benchTarget
+}
+
+type benchRenderer interface {
+	Draw(dst benchTarget, left, top int)
+	Close()
+}
+
+type benchTarget interface {
+	Clear()
+	Bounds() image.Rectangle
+	Deallocate()
+}
+
+type ebitenBackend struct{}
+
+func (ebitenBackend) Name() string { return "Ebiten" }
+
+func (ebitenBackend) NewRenderer(dg *dualgrid.DualGrid) benchRenderer {
+	return &ebitenRenderer{renderer: ebitenrender.NewRenderer(dg)}
+}
+
+func (ebitenBackend) NewTarget(width, height int) benchTarget {
+	return &ebitenTarget{image: ebiten.NewImage(width, height)}
+}
+
+type ebitenRenderer struct {
+	renderer *ebitenrender.Renderer
+}
+
+func (r *ebitenRenderer) Draw(dst benchTarget, left, top int) {
+	target, ok := dst.(*ebitenTarget)
+	if !ok || target.image == nil || r.renderer == nil {
+		return
+	}
+	bounds := target.image.Bounds()
+	worldView := image.Rect(left, top, left+bounds.Dx(), top+bounds.Dy())
+	var opts ebiten.DrawImageOptions
+	opts.GeoM.Translate(float64(-left), float64(-top))
+	r.renderer.Draw(target.image, worldView, &opts)
+}
+
+func (r *ebitenRenderer) Close() {
+	if r.renderer != nil {
+		r.renderer.Close()
+		r.renderer = nil
+	}
+}
+
+type ebitenTarget struct {
+	image *ebiten.Image
+}
+
+func (t *ebitenTarget) Clear() {
+	if t.image != nil {
+		t.image.Clear()
+	}
+}
+
+func (t *ebitenTarget) Bounds() image.Rectangle {
+	if t.image == nil {
+		return image.Rectangle{}
+	}
+	return t.image.Bounds()
+}
+
+func (t *ebitenTarget) Deallocate() {
+	if t.image != nil {
+		t.image.Deallocate()
+		t.image = nil
+	}
+}
+
+type cpuBackend struct{}
+
+func (cpuBackend) Name() string { return "CPU" }
+
+func (cpuBackend) NewRenderer(dg *dualgrid.DualGrid) benchRenderer {
+	return &cpuRenderer{renderer: cpurender.NewRenderer(dg)}
+}
+
+func (cpuBackend) NewTarget(width, height int) benchTarget {
+	return &cpuTarget{image: image.NewRGBA(image.Rect(0, 0, width, height))}
+}
+
+type cpuRenderer struct {
+	renderer *cpurender.Renderer
+}
+
+func (r *cpuRenderer) Draw(dst benchTarget, left, top int) {
+	target, ok := dst.(*cpuTarget)
+	if !ok || target.image == nil || r.renderer == nil {
+		return
+	}
+	bounds := target.image.Bounds()
+	worldView := image.Rect(left, top, left+bounds.Dx(), top+bounds.Dy())
+	r.renderer.Draw(target.image, worldView)
+}
+
+func (r *cpuRenderer) Close() {
+	if r.renderer != nil {
+		r.renderer.Close()
+		r.renderer = nil
+	}
+}
+
+type cpuTarget struct {
+	image *image.RGBA
+}
+
+func (t *cpuTarget) Clear() {
+	if t.image != nil {
+		clear(t.image.Pix)
+	}
+}
+
+func (t *cpuTarget) Bounds() image.Rectangle {
+	if t.image == nil {
+		return image.Rectangle{}
+	}
+	return t.image.Bounds()
+}
+
+func (t *cpuTarget) Deallocate() {
+	t.image = nil
+}
+
+func parseBackend(name string) (benchBackend, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "ebiten":
+		return ebitenBackend{}, nil
+	case "cpu", "image":
+		return cpuBackend{}, nil
+	default:
+		return nil, fmt.Errorf("unknown renderer %q (want ebiten or cpu)", name)
+	}
+}
+
+type progressPrinter struct {
+	out       io.Writer
+	current   int
+	total     int
+	phase     string
+	drawn     bool
+	lastDraw  time.Time
+	startedAt time.Time
+}
+
+func newProgressPrinter(out io.Writer, total int) *progressPrinter {
+	return &progressPrinter{
+		out:       out,
+		total:     total,
+		startedAt: time.Now(),
+	}
+}
+
+func (p *progressPrinter) Update(phase string, current int) {
+	if p == nil {
+		return
+	}
+	if current > p.total {
+		current = p.total
+	}
+	p.current = current
+	phaseChanged := phase != p.phase
+	if phaseChanged {
+		p.phase = phase
+	}
+	now := time.Now()
+	if !phaseChanged && p.drawn && now.Sub(p.lastDraw) < 100*time.Millisecond && current < p.total {
+		return
+	}
+	p.lastDraw = now
+	p.draw()
+}
+
+func (p *progressPrinter) draw() {
+	if p == nil {
+		return
+	}
+	percent := 0
+	if p.total > 0 {
+		percent = p.current * 100 / p.total
+	}
+	const barWidth = 30
+	filled := percent * barWidth / 100
+	if filled > barWidth {
+		filled = barWidth
+	}
+	bar := strings.Repeat("#", filled) + strings.Repeat("-", barWidth-filled)
+	elapsed := time.Since(p.startedAt).Round(time.Second)
+	fmt.Fprintf(
+		p.out,
+		"\r\x1b[2K[%s] %3d%%  %-42s  %s",
+		bar,
+		percent,
+		p.phase,
+		elapsed,
+	)
+	p.drawn = true
+}
+
+func (p *progressPrinter) ClearLine() {
+	if p == nil || !p.drawn {
+		return
+	}
+	fmt.Fprint(p.out, "\r\x1b[2K")
+	p.drawn = false
+}
+
+func (p *progressPrinter) Finish() {
+	if p == nil {
+		return
+	}
+	p.Update("Done", p.total)
+	p.draw()
+	fmt.Fprintln(p.out)
+	p.drawn = false
+}
+
+type reportingWriter struct {
+	dst      io.Writer
+	progress *progressPrinter
+}
+
+func (w *reportingWriter) Write(p []byte) (int, error) {
+	if w.progress != nil {
+		w.progress.ClearLine()
+	}
+	return w.dst.Write(p)
+}
 
 type BenchGame struct {
-	dg       dualgrid.DualGrid
-	canvas   *ebiten.Image
-	viewport *ebiten.Image
+	backend  benchBackend
+	dg       *dualgrid.DualGrid
+	renderer benchRenderer
+	canvas   benchTarget
+	viewport benchTarget
 	frame    int
 	phase    string
 
@@ -61,29 +304,32 @@ type BenchGame struct {
 	elapsed    time.Duration
 	baselineNs int64
 
-	scaleSizes  []int
-	scaleIdx    int
-	scaleDg     dualgrid.DualGrid
-	scaleCanvas *ebiten.Image
+	scaleSizes    []int
+	scaleIdx      int
+	scaleDg       *dualgrid.DualGrid
+	scaleRenderer benchRenderer
+	scaleCanvas   benchTarget
 
 	totalFrame int
 	phaseName  string
+	progress   *progressPrinter
+	done       bool
 }
 
-func setupDualGrid(width, height int) dualgrid.DualGrid {
+func setupDualGrid(width, height int) *dualgrid.DualGrid {
 	dg := dualgrid.NewDualGrid(width, height, tileSize, MatGrass)
 
-	rockMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[0], assets.Images["rockMask"], dualgrid.VariantMap{})
-	dirtMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[1], assets.Images["rockMask"], dualgrid.VariantMap{})
+	rockMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[0], assets.Images["rockMask"], nil)
+	dirtMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[1], assets.Images["rockMask"], nil)
 	darkGrassMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[2], assets.Images["grassMask"], dualgrid.VariantRows{
 		4: {dualgrid.RightEdge, dualgrid.BottomEdge, dualgrid.TopEdge, dualgrid.LeftEdge},
 	})
-	grassMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[3], assets.Images["softMask"], dualgrid.VariantMap{})
-	greenGrass, _ := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], dualgrid.VariantMap{})
+	grassMat, _ := dualgrid.NewMaterialFromMask(tileSize, matTextures[3], assets.Images["softMask"], nil)
+	greenGrass, _ := dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], nil)
 	tallGrass, _ := dualgrid.NewMaterialFromTilemap(
 		tileSize,
 		assets.Images["grass_tall"],
-		dualgrid.VariantMap{},
+		nil,
 		dualgrid.WithCellSize(tileSize, 2*tileSize),
 	)
 
@@ -94,7 +340,7 @@ func setupDualGrid(width, height int) dualgrid.DualGrid {
 	dg.AddMaterial(greenGrass)
 	dg.AddMaterial(tallGrass)
 
-	fillPattern(&dg)
+	fillPattern(dg)
 	return dg
 }
 
@@ -116,13 +362,9 @@ func fillPattern(dg *dualgrid.DualGrid) {
 	}
 }
 
-func drawChunkedTo(dg *dualgrid.DualGrid, dst *ebiten.Image, left, top int) {
+func drawChunkedTo(renderer benchRenderer, dst benchTarget, left, top int) {
 	dst.Clear()
-	bounds := dst.Bounds()
-	worldView := image.Rect(left, top, left+bounds.Dx(), top+bounds.Dy())
-	var opts ebiten.DrawImageOptions
-	opts.GeoM.Translate(float64(-left), float64(-top))
-	dg.DrawTo(dst, worldView, &opts)
+	renderer.Draw(dst, left, top)
 }
 
 func memDiff(before, after *runtime.MemStats) (bytes, allocs uint64) {
@@ -168,7 +410,7 @@ func (g *BenchGame) endBench(label string, ops int) {
 		label, fmtDuration(perOpNs), fmtBytes(perOpB), perOpA, fmtDuration(libNs), fmtBytes(libB), libA)
 }
 
-// endBenchRaw reports one-shot measurements without subtracting the Ebiten baseline.
+// endBenchRaw reports one-shot measurements without subtracting the renderer baseline.
 func (g *BenchGame) endBenchRaw(label string, ops int) {
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
@@ -203,17 +445,39 @@ func fmtBytes(b uint64) string {
 }
 
 func (g *BenchGame) Update() error {
+	if g.done {
+		return ebiten.Termination
+	}
+	if err := g.step(); err != nil {
+		return err
+	}
+	if g.done {
+		return ebiten.Termination
+	}
+	return nil
+}
+
+func runHeadless(game *BenchGame) error {
+	for !game.done {
+		if err := game.step(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *BenchGame) step() error {
 	g.totalFrame++
 	switch g.phase {
 
 	case "warmup":
-		drawChunkedTo(&g.dg, g.canvas, 0, 0)
+		drawChunkedTo(g.renderer, g.canvas, 0, 0)
 		g.frame++
 		if g.frame >= warmupFrames {
 			fmt.Fprintf(out, "Grid: %dx%d (%d cells)  |  Materials: %d  |  Frames: %d\n",
 				gridWidth, gridHeight, gridWidth*gridHeight, len(g.dg.Layers), benchFrames)
 			fmt.Fprintf(out, "Viewport: %dx%d\n\n", screenW, screenH)
-			g.phaseName = "Ebiten baseline"
+			g.phaseName = fmt.Sprintf("%s baseline", g.backend.Name())
 			g.startBench("baseline")
 		}
 
@@ -230,7 +494,7 @@ func (g *BenchGame) Update() error {
 			g.baselineNs = g.elapsed.Nanoseconds() / int64(benchFrames)
 			g.hasBaseline = true
 			fmt.Fprintf(out, "%-45s  %10s  per-op: %10s  %4d allocs\n\n",
-				fmt.Sprintf("Ebiten baseline (idle, %d frames)", benchFrames),
+				fmt.Sprintf("%s baseline (idle, %d frames)", g.backend.Name(), benchFrames),
 				fmtDuration(g.baselineNs), fmtBytes(g.baselineB), g.baselineA)
 			g.phaseName = "DrawTo (dirty full grid)"
 			g.startBench("chunked_dirty")
@@ -239,7 +503,7 @@ func (g *BenchGame) Update() error {
 	case "chunked_dirty":
 		g.dg.MarkDirty()
 		t := time.Now()
-		drawChunkedTo(&g.dg, g.canvas, 0, 0)
+		drawChunkedTo(g.renderer, g.canvas, 0, 0)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -250,7 +514,7 @@ func (g *BenchGame) Update() error {
 
 	case "chunked_clean":
 		t := time.Now()
-		drawChunkedTo(&g.dg, g.canvas, 0, 0)
+		drawChunkedTo(g.renderer, g.canvas, 0, 0)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -262,7 +526,7 @@ func (g *BenchGame) Update() error {
 	case "viewport_dirty":
 		g.dg.MarkDirty()
 		t := time.Now()
-		drawChunkedTo(&g.dg, g.viewport, 100, 100)
+		drawChunkedTo(g.renderer, g.viewport, 100, 100)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -273,7 +537,7 @@ func (g *BenchGame) Update() error {
 
 	case "viewport_clean":
 		t := time.Now()
-		drawChunkedTo(&g.dg, g.viewport, 100, 100)
+		drawChunkedTo(g.renderer, g.viewport, 100, 100)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -283,7 +547,7 @@ func (g *BenchGame) Update() error {
 		}
 
 	case "redraw_region":
-		drawChunkedTo(&g.dg, g.canvas, 0, 0)
+		drawChunkedTo(g.renderer, g.canvas, 0, 0)
 		t := time.Now()
 		g.dg.MarkRegionDirty(gridWidth/2, gridHeight/2, 1, 1)
 		g.elapsed += time.Since(t)
@@ -387,7 +651,7 @@ func (g *BenchGame) Update() error {
 	case "mat_tilemap":
 		t := time.Now()
 		for range benchFrames {
-			dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], dualgrid.VariantMap{})
+			dualgrid.NewMaterialFromTilemap(tileSize, assets.Images["grassTilemap"], nil)
 		}
 		g.elapsed += time.Since(t)
 		g.endBenchRaw(fmt.Sprintf("NewMaterialFromTilemap (%d calls)", benchFrames), benchFrames)
@@ -397,7 +661,7 @@ func (g *BenchGame) Update() error {
 	case "mat_mask":
 		t := time.Now()
 		for range benchFrames {
-			dualgrid.NewMaterialFromMask(tileSize, matTextures[0], assets.Images["rockMask"], dualgrid.VariantMap{})
+			dualgrid.NewMaterialFromMask(tileSize, matTextures[0], assets.Images["rockMask"], nil)
 		}
 		g.elapsed += time.Since(t)
 		g.endBenchRaw(fmt.Sprintf("NewMaterialFromMask (%d calls)", benchFrames), benchFrames)
@@ -422,17 +686,35 @@ func (g *BenchGame) Update() error {
 		g.phase = "scale_setup"
 
 	case "scale_setup":
+		if g.scaleRenderer != nil {
+			g.scaleRenderer.Close()
+			g.scaleRenderer = nil
+		}
+		if g.scaleCanvas != nil {
+			g.scaleCanvas.Deallocate()
+			g.scaleCanvas = nil
+		}
+		if g.renderer != nil {
+			g.renderer.Close()
+			g.renderer = nil
+		}
+		if g.canvas != nil {
+			g.canvas.Deallocate()
+			g.canvas = nil
+		}
+		runtime.GC()
 		size := g.scaleSizes[g.scaleIdx]
 		g.scaleDg = setupDualGrid(size, size)
-		g.scaleCanvas = ebiten.NewImage((size+1)*tileSize, (size+1)*tileSize)
-		drawChunkedTo(&g.scaleDg, g.scaleCanvas, 0, 0)
+		g.scaleRenderer = g.backend.NewRenderer(g.scaleDg)
+		g.scaleCanvas = g.backend.NewTarget((size+1)*tileSize, (size+1)*tileSize)
+		drawChunkedTo(g.scaleRenderer, g.scaleCanvas, 0, 0)
 		g.phaseName = fmt.Sprintf("Scaling: DrawTo (%dx%d)", size, size)
 		g.startBench("scale_drawto")
 
 	case "scale_drawto":
 		g.scaleDg.MarkDirty()
 		t := time.Now()
-		drawChunkedTo(&g.scaleDg, g.scaleCanvas, 0, 0)
+		drawChunkedTo(g.scaleRenderer, g.scaleCanvas, 0, 0)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -444,7 +726,7 @@ func (g *BenchGame) Update() error {
 
 	case "scale_view":
 		t := time.Now()
-		drawChunkedTo(&g.scaleDg, g.viewport, 0, 0)
+		drawChunkedTo(g.scaleRenderer, g.viewport, 0, 0)
 		g.elapsed += time.Since(t)
 		g.frame++
 		if g.frame >= benchFrames {
@@ -472,9 +754,12 @@ func (g *BenchGame) Update() error {
 		}
 
 	case "done":
-		return ebiten.Termination
+		g.done = true
 	}
 
+	if g.progress != nil {
+		g.progress.Update(g.phaseName, g.totalFrame)
+	}
 	return nil
 }
 
@@ -507,6 +792,20 @@ func (g *BenchGame) Layout(_, _ int) (int, int) { return screenW, screenH }
 func main() {
 	runtime.GOMAXPROCS(1)
 
+	rendererName := flag.String("renderer", "ebiten", "renderer backend to benchmark: ebiten or cpu")
+	frames := flag.Int("frames", benchFrames, "frames/iterations per benchmark phase")
+	flag.Parse()
+	if *frames <= 0 {
+		log.Fatal("-frames must be positive")
+	}
+	benchFrames = *frames
+	totalExpectedFrames = warmupFrames + benchFrames + 9*benchFrames + 3 + 3 + 4*(1+2*benchFrames)
+
+	backend, err := parseBackend(*rendererName)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	_, srcFile, _, _ := runtime.Caller(0)
 	dir := filepath.Dir(srcFile)
 	filename := filepath.Join(dir, time.Now().Format("2006-01-02_15-04-05")+".txt")
@@ -515,17 +814,16 @@ func main() {
 		log.Fatal(err)
 	}
 	defer f.Close()
-	out = io.MultiWriter(os.Stdout, f)
 
-	matTextures = make([]*ebiten.Image, assets.Images["materialTypes"].Bounds().Dx()/tileSize)
-	for i := range matTextures {
-		matTextures[i] = assets.Images["materialTypes"].SubImage(
-			image.Rect(i*tileSize, 0, i*tileSize+tileSize, tileSize),
-		).(*ebiten.Image)
+	progress := newProgressPrinter(os.Stderr, totalExpectedFrames)
+	out = &reportingWriter{
+		dst:      io.MultiWriter(os.Stdout, f),
+		progress: progress,
 	}
 
-	ebiten.SetWindowSize(screenW, screenH)
-	ebiten.SetWindowTitle("DualGrid Benchmark")
+	matTextures = assets.TileStrip("materialTypes", tileSize)
+
+	fmt.Fprintf(out, "Renderer: %s\n", backend.Name())
 
 	var mBefore, mAfter runtime.MemStats
 	runtime.GC()
@@ -539,18 +837,31 @@ func main() {
 		fmt.Sprintf("Setup (%dx%d, %d materials)", gridWidth, gridHeight, len(dg.Layers)),
 		fmtDuration(setupDur.Nanoseconds()), fmtBytes(bytes), allocs)
 
-	canvas := ebiten.NewImage((gridWidth+1)*tileSize, (gridHeight+1)*tileSize)
-	viewport := ebiten.NewImage(screenW, screenH)
+	canvas := backend.NewTarget((gridWidth+1)*tileSize, (gridHeight+1)*tileSize)
+	viewport := backend.NewTarget(screenW, screenH)
 
 	game := &BenchGame{
+		backend:   backend,
 		dg:        dg,
+		renderer:  backend.NewRenderer(dg),
 		canvas:    canvas,
 		viewport:  viewport,
 		phase:     "warmup",
 		phaseName: "Warmup",
+		progress:  progress,
 	}
+	progress.Update("Warmup", 0)
 
-	if err := ebiten.RunGame(game); err != nil {
-		log.Fatal(err)
+	if backend.Name() == "Ebiten" {
+		ebiten.SetWindowSize(screenW, screenH)
+		ebiten.SetWindowTitle("DualGrid Benchmark")
+		if err := ebiten.RunGame(game); err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		if err := runHeadless(game); err != nil {
+			log.Fatal(err)
+		}
 	}
+	progress.Finish()
 }

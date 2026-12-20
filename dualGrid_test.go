@@ -3,13 +3,8 @@ package dualgrid
 import (
 	"bytes"
 	"encoding/gob"
-	"errors"
-	"fmt"
 	"image"
-	"image/color"
 	"testing"
-
-	"github.com/hajimehoshi/ebiten/v2"
 )
 
 func TestMarshalUnmarshalMaterialNames(t *testing.T) {
@@ -32,8 +27,10 @@ func TestMarshalUnmarshalMaterialNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !dst.HasMaterialName("grass") || !dst.HasMaterialName("stone") {
-		t.Fatalf("material names not restored: %v", dst.GetMaterialNames())
+	grassType, grassOK := dst.GetMaterialType("grass")
+	stoneType, stoneOK := dst.GetMaterialType("stone")
+	if !grassOK || !stoneOK || grassType != 0 || stoneType != 1 {
+		t.Fatalf("material names = (%d,%t), (%d,%t), want (0,true), (1,true)", grassType, grassOK, stoneType, stoneOK)
 	}
 	if dst.Layers[0].Name != "grass" || dst.Layers[1].Name != "stone" {
 		t.Fatalf("layer names = %q, %q", dst.Layers[0].Name, dst.Layers[1].Name)
@@ -98,238 +95,189 @@ func TestUnmarshalRejectsInvalidData(t *testing.T) {
 	})
 }
 
-type renderPixelGame struct {
-	err error
-}
-
-func (g *renderPixelGame) Update() error {
-	g.err = errors.Join(
-		checkMaskAlphaPixels(),
-		checkChunkSeamPixels(),
-		checkTallChunkBorderPixels(),
-		checkDebugPixels(),
-	)
-	return ebiten.Termination
-}
-
-func (g *renderPixelGame) Draw(*ebiten.Image) {}
-
-func (g *renderPixelGame) Layout(_, _ int) (int, int) { return 1, 1 }
-
-func TestRenderingPixels(t *testing.T) {
-	game := &renderPixelGame{}
-	if err := ebiten.RunGame(game); err != nil {
-		t.Fatal(err)
+func TestAddMaterialNormalizesAndReplacesByName(t *testing.T) {
+	dg := NewDualGrid(2, 2, 16, 0)
+	first := dg.AddMaterial(Material{Name: "ground"})
+	if first != 0 {
+		t.Fatalf("first material index = %d, want 0", first)
 	}
-	if game.err != nil {
-		t.Fatal(game.err)
+	ground := dg.Layers[first]
+	if ground.Width != 16 || ground.Height != 16 || ground.OriginX != 8 || ground.OriginY != 16 {
+		t.Fatalf(
+			"normalized geometry = %dx%d origin (%d,%d), want 16x16 origin (8,16)",
+			ground.Width,
+			ground.Height,
+			ground.OriginX,
+			ground.OriginY,
+		)
+	}
+	replacement := dg.AddMaterial(Material{
+		Name:    "ground",
+		Width:   8,
+		Height:  32,
+		OriginX: 4,
+		OriginY: 16,
+	})
+	if replacement != first {
+		t.Fatalf("replacement index = %d, want %d", replacement, first)
+	}
+	if len(dg.Layers) != 1 {
+		t.Fatalf("layer count = %d, want 1", len(dg.Layers))
+	}
+	if dg.Layers[first].Height != 32 {
+		t.Fatalf("replacement height = %d, want 32", dg.Layers[first].Height)
 	}
 }
 
-func checkMaskAlphaPixels() error {
+func TestMaterialOverhangs(t *testing.T) {
 	tests := []struct {
-		name         string
-		textureAlpha uint8
-		maskAlpha    uint8
-		expected     uint8
+		name       string
+		material   Material
+		wantTop    int
+		wantBottom int
 	}{
-		{name: "opaque texture", textureAlpha: 255, maskAlpha: 128, expected: 128},
-		{name: "soft texture", textureAlpha: 128, maskAlpha: 128, expected: 64},
+		{name: "default geometry", material: Material{}},
+		{
+			name:     "upward overhang",
+			material: Material{Width: 16, Height: 32, OriginX: 8, OriginY: 32},
+			wantTop:  16,
+		},
+		{
+			name:       "downward overhang",
+			material:   Material{Width: 16, Height: 32, OriginX: 8, OriginY: 16},
+			wantBottom: 16,
+		},
+		{
+			name:       "zero origin Y extends downward",
+			material:   Material{Width: 16, Height: 32, OriginX: 8, OriginY: 0},
+			wantBottom: 32,
+		},
 	}
 	for _, tt := range tests {
-		texture := ebiten.NewImage(1, 1)
-		texture.Fill(color.NRGBA{R: 255, G: 255, B: 255, A: tt.textureAlpha})
-		mask := ebiten.NewImage(4, 4)
-		mask.Fill(color.NRGBA{R: 255, G: 255, B: 255, A: tt.maskAlpha})
-		mat, err := NewMaterialFromMask(1, texture, mask, VariantMap{})
-		if err != nil {
-			return err
-		}
-		r, _, _, a := mat.Texture.At(0, 0).RGBA()
-		gotAlpha := uint8(a >> 8)
-		if uint8Difference(gotAlpha, tt.expected) > 1 {
-			return fmt.Errorf("%s: mask output alpha = %d, want %d", tt.name, gotAlpha, tt.expected)
-		}
-		gotRed := uint8(r >> 8)
-		if uint8Difference(gotRed, tt.expected) > 1 {
-			return fmt.Errorf("%s: premultiplied red = %d, want %d", tt.name, gotRed, tt.expected)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			top, bottom := tt.material.overhangs(16)
+			if top != tt.wantTop || bottom != tt.wantBottom {
+				t.Fatalf("overhangs = (%d,%d), want (%d,%d)", top, bottom, tt.wantTop, tt.wantBottom)
+			}
+		})
 	}
-	return nil
 }
 
-func checkChunkSeamPixels() error {
-	dg := NewDualGrid(65, 65, 2, 0)
-	texture := ebiten.NewImage(16*2, 2)
-	texture.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
-	dg.AddMaterial(Material{Texture: texture})
-	blackTexture := ebiten.NewImage(16*2, 2)
-	blackTexture.Fill(color.RGBA{A: 255})
-	dg.AddMaterial(Material{Texture: blackTexture})
-
-	const (
-		left = 60
-		top  = 60
-		size = 70
-	)
-	dst := ebiten.NewImage(size, size)
-	view := image.Rect(left, top, left+size, top+size)
-	var opts ebiten.DrawImageOptions
-	opts.GeoM.Translate(-left, -top)
-	dg.DrawTo(dst, view, &opts)
-
-	for _, point := range []image.Point{
-		{X: 0, Y: 0},
-		{X: 3, Y: 3},
-		{X: 4, Y: 4},
-		{X: 5, Y: 5},
-		{X: 68, Y: 4},
-		{X: 4, Y: 68},
-		{X: 69, Y: 69},
-	} {
-		r, g, b, a := dst.At(point.X, point.Y).RGBA()
-		if r != 0xffff || g != 0xffff || b != 0xffff || a != 0xffff {
-			return fmt.Errorf("pixel %v = (%04x, %04x, %04x, %04x), want opaque white", point, r, g, b, a)
-		}
-	}
-
-	dg.SetCell(32, 32, 1)
-	dg.MarkRegionDirty(32, 32, 1, 1)
-	dg.DrawTo(dst, view, &opts)
-	r, g, b, a := dst.At(5, 5).RGBA()
-	if r != 0 || g != 0 || b != 0 || a != 0xffff {
-		return fmt.Errorf("painted pixel = (%04x, %04x, %04x, %04x), want opaque black", r, g, b, a)
-	}
-
-	dg.SetCell(32, 32, 0)
-	dg.MarkRegionDirty(32, 32, 1, 1)
-	dg.DrawTo(dst, view, &opts)
-	r, g, b, a = dst.At(5, 5).RGBA()
-	if r != 0xffff || g != 0xffff || b != 0xffff || a != 0xffff {
-		return fmt.Errorf("erased pixel = (%04x, %04x, %04x, %04x), want opaque white", r, g, b, a)
-	}
-	return nil
-}
-
-func checkTallChunkBorderPixels() error {
-	dg := NewDualGrid(64, 64, 2, 0)
-	baseTexture := ebiten.NewImage(16*2, 2)
-	baseTexture.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
-	dg.AddMaterial(Material{Texture: baseTexture})
-
-	wallSheet := ebiten.NewImage(4*2, 4*4)
-	wallSheet.Fill(color.RGBA{A: 255})
-	wall, err := NewMaterialFromTilemap(
-		2,
-		wallSheet,
-		VariantMap{},
-		WithCellSize(2, 4),
-	)
-	if err != nil {
-		return err
-	}
-	dg.AddMaterial(wall)
-	dg.SetCell(32, 32, 1)
-
-	const (
-		left = 60
-		top  = 58
-	)
-	dst := ebiten.NewImage(12, 16)
-	view := image.Rect(left, top, 72, 74)
-	var opts ebiten.DrawImageOptions
-	opts.GeoM.Translate(-left, -top)
-	dg.DrawTo(dst, view, &opts)
-
+func TestAutoCapCell(t *testing.T) {
 	tests := []struct {
-		name      string
-		worldX    int
-		worldY    int
-		wantWhite bool
+		name  string
+		setup func(*DualGrid)
+		point image.Point
+		want  TileType
 	}{
-		{name: "above overhang", worldX: 64, worldY: 61, wantWhite: true},
-		{name: "top of overhang", worldX: 64, worldY: 62},
-		{name: "overhang above base chunk", worldX: 64, worldY: 63},
-		{name: "bottom anchored base", worldX: 64, worldY: 65},
-		{name: "unpainted neighboring column", worldX: 60, worldY: 62, wantWhite: true},
+		{
+			name: "extend north cap",
+			setup: func(dg *DualGrid) {
+				dg.SetCell(1, 2, 1)
+			},
+			point: image.Pt(1, 1),
+			want:  1,
+		},
+		{
+			name: "extend north cap on top boundary",
+			setup: func(dg *DualGrid) {
+				dg.SetCell(1, 1, 1)
+			},
+			point: image.Pt(1, 0),
+			want:  1,
+		},
+		{
+			name: "trim isolated south segment",
+			setup: func(dg *DualGrid) {
+				dg.SetCell(0, 1, 0)
+				dg.SetCell(1, 1, 0)
+				dg.SetCell(2, 1, 0)
+				dg.SetCell(3, 1, 0)
+				dg.SetCell(1, 2, 1)
+				dg.SetCell(2, 2, 1)
+				dg.SetCell(3, 2, 1)
+			},
+			point: image.Pt(2, 2),
+			want:  2,
+		},
+		{
+			name: "preserve longer south cap",
+			setup: func(dg *DualGrid) {
+				for x := 1; x <= 4; x++ {
+					dg.SetCell(x, 1, 0)
+					dg.SetCell(x, 2, 1)
+				}
+			},
+			point: image.Pt(3, 2),
+			want:  1,
+		},
 	}
 	for _, tt := range tests {
-		r, g, b, a := dst.At(tt.worldX-left, tt.worldY-top).RGBA()
-		expected := uint32(0)
-		if tt.wantWhite {
-			expected = 0xffff
-		}
-		if r != expected || g != expected || b != expected || a != 0xffff {
-			return fmt.Errorf(
-				"%s: pixel = (%04x, %04x, %04x, %04x), want RGB %04x and opaque alpha",
-				tt.name,
-				r,
-				g,
-				b,
-				a,
-				expected,
-			)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			dg := NewDualGrid(6, 4, 16, 2)
+			tt.setup(dg)
+			cell := dg.GetCell(tt.point.X, tt.point.Y)
+			if got := dg.autoCapCell(tt.point.X, tt.point.Y, cell, 1); got != tt.want {
+				t.Fatalf("autoCapCell(%v) = %d, want %d", tt.point, got, tt.want)
+			}
+		})
 	}
-	return nil
 }
 
-func checkDebugPixels() error {
-	dg := NewDualGrid(1, 1, 16, 0)
-	dst := ebiten.NewImage(514, 514)
-	dg.DrawDebugTo(dst, image.Rect(0, 0, 514, 514), nil)
-
-	materialColor := debugMaterialColor(0)
-	foundMaterialBorder := false
-	for y := 8; y < 24; y++ {
-		for x := 6; x <= 9; x++ {
-			if got := dst.At(x, y).(color.RGBA); got == materialColor {
-				foundMaterialBorder = true
-			}
-		}
+func TestChunkVersionsTrackDirtyInvalidation(t *testing.T) {
+	dg := NewDualGrid(64, 64, 16, 0)
+	origin := image.Pt(0, 0)
+	neighbor := image.Pt(1, 0)
+	initial := dg.ChunkVersion(origin)
+	if initial == 0 {
+		t.Fatal("initial chunk version is zero")
 	}
-	if !foundMaterialBorder {
-		return fmt.Errorf("cell border color %v was not drawn", materialColor)
-	}
-	foundChunkBorder := false
-	for y := 0; y < 514; y++ {
-		for x := 510; x < 514; x++ {
-			if got := dst.At(x, y).(color.RGBA); got == debugChunkBorderColor {
-				foundChunkBorder = true
-			}
-		}
-	}
-	if !foundChunkBorder {
-		return fmt.Errorf("chunk border color %v was not drawn", debugChunkBorderColor)
+	if got := dg.ChunkVersion(neighbor); got != initial {
+		t.Fatalf("neighbor version = %d, want %d", got, initial)
 	}
 
-	largeGrid := NewDualGrid(512, 512, 16, 0)
-	largeDst := ebiten.NewImage(128, 128)
-	var largeOpts ebiten.DrawImageOptions
-	largeOpts.GeoM.Scale(1.0/64, 1.0/64)
-	worldSize := 512 * 16
-	largeGrid.DrawDebugTo(largeDst, image.Rect(0, 0, worldSize, worldSize), &largeOpts)
-	foundChunkBorder = false
-	for y := 0; y < 128; y++ {
-		for x := 0; x < 128; x++ {
-			got := largeDst.At(x, y).(color.RGBA)
-			if got == materialColor {
-				return fmt.Errorf("zoomed-out debug view drew material cell borders")
-			}
-			if got == debugChunkBorderColor {
-				foundChunkBorder = true
-			}
-		}
+	dg.SetCell(1, 1, 1)
+	if got := dg.ChunkVersion(origin); got != initial {
+		t.Fatalf("SetCell changed version to %d, want %d", got, initial)
 	}
-	if !foundChunkBorder {
-		return fmt.Errorf("zoomed-out debug view did not draw chunk borders")
-	}
-	return nil
-}
 
-func uint8Difference(a, b uint8) uint8 {
-	if a > b {
-		return a - b
+	dg.MarkRegionDirty(1, 1, 1, 1)
+	regionVersion := dg.ChunkVersion(origin)
+	if regionVersion == initial {
+		t.Fatal("MarkRegionDirty did not change affected chunk version")
 	}
-	return b - a
+	if got := dg.ChunkVersion(neighbor); got != initial {
+		t.Fatalf("unaffected chunk version = %d, want %d", got, initial)
+	}
+
+	dg.MarkDirty()
+	dirtyVersion := dg.ChunkVersion(neighbor)
+	if dirtyVersion == initial || dirtyVersion == regionVersion {
+		t.Fatalf("MarkDirty version = %d, want new version", dirtyVersion)
+	}
+	if got := dg.ChunkVersion(origin); got != dirtyVersion {
+		t.Fatalf("origin version after MarkDirty = %d, want %d", got, dirtyVersion)
+	}
+
+	dg.AddMaterial(Material{})
+	addVersion := dg.ChunkVersion(origin)
+	if addVersion == dirtyVersion {
+		t.Fatal("AddMaterial did not change chunk version")
+	}
+
+	beforeNoop := dg.ChunkVersion(origin)
+	dg.MarkRegionDirty(0, 0, 0, 1)
+	if got := dg.ChunkVersion(origin); got != beforeNoop {
+		t.Fatalf("empty MarkRegionDirty changed version to %d, want %d", got, beforeNoop)
+	}
+
+	var zero DualGrid
+	zeroInitial := zero.ChunkVersion(origin)
+	if zeroInitial == 0 {
+		t.Fatal("zero-value DualGrid chunk version is zero")
+	}
+	zero.MarkDirty()
+	if got := zero.ChunkVersion(origin); got == zeroInitial {
+		t.Fatal("zero-value DualGrid MarkDirty did not change version")
+	}
 }

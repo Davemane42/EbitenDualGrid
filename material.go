@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-
-	"github.com/hajimehoshi/ebiten/v2"
 )
 
 var (
@@ -19,22 +17,32 @@ var (
 
 // Material holds the pre-processed texture strip and variant data for one tile type.
 //
-// Texture is a horizontal strip of Width by Height slots. The first 16 slots
-// are the computed texture, followed by any variant tiles. OriginX and OriginY
-// identify the sprite pixel anchored to the dual cell's bottom-center.
+// Texture is a horizontal strip of Width by Height slots in canonical
+// premultiplied-alpha RGBA format. The first 16 slots are the computed
+// canonical shapes followed by any variant tiles. Slot n starts at
+// x = n*Width. OriginX and OriginY identify the sprite pixel anchored to the
+// dual cell's bottom-center.
+// CellOverlay draws the Full slot over each logical cell instead of drawing the
+// canonical dual-grid shapes, covering lower-layer artwork within those cells.
+// The default material also covers the outer world margins. Overlays use the
+// same origin, overhang geometry, and Full-shape variants as canonical tiles.
+// AutoCap extends north-facing caps into higher layers above and removes
+// redundant south-facing segments between two neighboring caps.
 //
 // Name is the material's layer name. A named material is registered by the
 // DualGrid when it is added, so layer indices can be resolved from the
 // material's own name.
 type Material struct {
-	Name       string
-	Width      int
-	Height     int
-	OriginX    int
-	OriginY    int
-	TileCount  int
-	Texture    *ebiten.Image
-	VariantMap VariantMap
+	Name        string
+	CellOverlay bool
+	AutoCap     bool
+	Width       int
+	Height      int
+	OriginX     int
+	OriginY     int
+	TileCount   int
+	Texture     *image.RGBA
+	VariantMap  VariantMap
 }
 
 // MaterialOption configures material cell geometry.
@@ -85,17 +93,14 @@ func newMaterial(tileSize int, options []MaterialOption) (Material, error) {
 			tileSize,
 		)
 	}
-	if m.OriginY < m.Height {
-		return Material{}, fmt.Errorf(
-			"material origin Y %d is above sprite bottom %d; downward overhang is unsupported",
-			m.OriginY,
-			m.Height,
-		)
+	if m.OriginY < 0 {
+		return Material{}, fmt.Errorf("material origin Y %d must be non-negative", m.OriginY)
 	}
 	return m, nil
 }
 
-func (m Material) normalized(tileSize int) Material {
+// normalize fills default cell geometry for materials assembled by hand or restored from storage.
+func (m *Material) normalize(tileSize int) {
 	if m.Width <= 0 {
 		m.Width = tileSize
 	}
@@ -106,19 +111,26 @@ func (m Material) normalized(tileSize int) Material {
 		m.OriginX = m.Width / 2
 		m.OriginY = m.Height
 	}
-	return m
 }
 
-func (m Material) overhang(tileSize int) int {
-	m = m.normalized(tileSize)
-	return max(0, m.OriginY-tileSize)
+func (m *Material) overhangs(tileSize int) (top, bottom int) {
+	height := m.Height
+	if height <= 0 {
+		height = tileSize
+	}
+	originY := m.OriginY
+	if m.OriginX == 0 && originY == 0 {
+		originY = height
+	}
+	return max(0, originY-tileSize), max(0, height-originY)
 }
 
-// NewMaterialFromTilemap takes a 4x4 tilemap and builds a Material.
+// NewMaterialFromTilemap takes a 4xN tilemap sheet and builds a Material.
 // Cells default to tileSize squares; WithCellSize supports oversized slots.
+// The sheet is converted to premultiplied RGBA before its slots are copied.
 func NewMaterialFromTilemap(
 	tileSize int,
-	tilemapImage *ebiten.Image,
+	tilemapImage image.Image,
 	variants VariantSource,
 	options ...MaterialOption,
 ) (Material, error) {
@@ -129,84 +141,13 @@ func NewMaterialFromTilemap(
 	return newMaterialFromTilemap(m, tilemapImage, variants)
 }
 
-func validTilemapDimensions(img *ebiten.Image, width, height int) bool {
-	bounds := img.Bounds()
-	return bounds.Dx() == 4*width && bounds.Dy() >= 4*height && bounds.Dy()%height == 0
-}
-
-func newMaterialFromTilemap(m Material, tilemapImage *ebiten.Image, source VariantSource) (Material, error) {
-	if !validTilemapDimensions(tilemapImage, m.Width, m.Height) {
-		return Material{}, ErrTilemapDimension
-	}
-
-	variants := []Variant{}
-	if source != nil {
-		variants = source.sourceVariants()
-	}
-	sourceRows := tilemapImage.Bounds().Dy() / m.Height
-	for _, variant := range variants {
-		if int(variant.Shape) >= 16 {
-			return Material{}, fmt.Errorf("invalid variant shape %d", variant.Shape)
-		}
-		if variant.Col < 0 || variant.Col >= 4 || variant.Row < 0 || variant.Row >= sourceRows {
-			return Material{}, fmt.Errorf(
-				"variant source cell (%d,%d) is outside the 4x%d sheet",
-				variant.Col,
-				variant.Row,
-				sourceRows,
-			)
-		}
-	}
-
-	m.TileCount = 16 + len(variants)
-	m.Texture = ebiten.NewImage(m.TileCount*m.Width, m.Height)
-	m.VariantMap = VariantMap{}
-
-	var opts ebiten.DrawImageOptions
-	for i := range 16 {
-		col, row := SourceCell(Shape(i))
-		x := col * m.Width
-		y := row * m.Height
-
-		opts.GeoM.Reset()
-		opts.GeoM.Translate(float64(i*m.Width), 0)
-
-		source := tilemapImage.SubImage(image.Rect(x, y, x+m.Width, y+m.Height)).(*ebiten.Image)
-		m.Texture.DrawImage(source, &opts)
-	}
-	for i, variant := range variants {
-		slot := 16 + i
-		if len(m.VariantMap[variant.Shape]) == 0 {
-			m.VariantMap[variant.Shape] = append(m.VariantMap[variant.Shape], int(variant.Shape))
-		}
-		m.VariantMap[variant.Shape] = append(m.VariantMap[variant.Shape], slot)
-
-		x := variant.Col * m.Width
-		y := variant.Row * m.Height
-		opts.GeoM.Reset()
-		opts.GeoM.Translate(float64(slot*m.Width), 0)
-
-		source := tilemapImage.SubImage(image.Rect(x, y, x+m.Width, y+m.Height)).(*ebiten.Image)
-		m.Texture.DrawImage(source, &opts)
-	}
-
-	return m, nil
-}
-
-var multiplyMaskBlend = ebiten.Blend{
-	BlendFactorSourceRGB:        ebiten.BlendFactorZero,
-	BlendFactorSourceAlpha:      ebiten.BlendFactorZero,
-	BlendFactorDestinationRGB:   ebiten.BlendFactorSourceColor,
-	BlendFactorDestinationAlpha: ebiten.BlendFactorSourceAlpha,
-	BlendOperationRGB:           ebiten.BlendOperationAdd,
-	BlendOperationAlpha:         ebiten.BlendOperationAdd,
-}
-
-// NewMaterialFromMask takes a base texture and a 4x4 mask and builds a Material.
+// NewMaterialFromMask takes a base texture and a 4xN mask and builds a Material.
 // WithCellSize supports oversized mask sheets sized 4*Width by 4*Height.
+// The premultiplied texture is repeated across the mask and multiplied by the
+// premultiplied mask channels.
 func NewMaterialFromMask(
 	tileSize int,
-	textureImage, maskImage *ebiten.Image,
+	textureImage, maskImage image.Image,
 	variants VariantSource,
 	options ...MaterialOption,
 ) (Material, error) {
@@ -214,31 +155,5 @@ func NewMaterialFromMask(
 	if err != nil {
 		return Material{}, err
 	}
-	if textureImage.Bounds().Dx() != m.Width || textureImage.Bounds().Dy() != m.Height {
-		return Material{}, ErrTextureDimension
-	}
-	if !validTilemapDimensions(maskImage, m.Width, m.Height) {
-		return Material{}, ErrMaskDimension
-	}
-
-	multiplyOpts := &ebiten.DrawImageOptions{
-		Blend: multiplyMaskBlend,
-	}
-
-	maskTileHeight := maskImage.Bounds().Dy() / m.Height
-
-	tempImage := ebiten.NewImage(maskImage.Bounds().Dx(), maskImage.Bounds().Dy())
-	defer tempImage.Deallocate()
-	var stampOpts ebiten.DrawImageOptions
-	for i := range maskTileHeight * 4 {
-		x := (i % 4) * m.Width
-		y := (i / 4) * m.Height
-
-		stampOpts.GeoM.Reset()
-		stampOpts.GeoM.Translate(float64(x), float64(y))
-		tempImage.DrawImage(textureImage, &stampOpts)
-	}
-	tempImage.DrawImage(maskImage, multiplyOpts)
-
-	return newMaterialFromTilemap(m, tempImage, variants)
+	return newMaterialFromMask(m, textureImage, maskImage, variants)
 }

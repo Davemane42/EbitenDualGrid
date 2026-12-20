@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "image": "rockTallWall2.png",
+  "tileSize": 16,
+  "cellWidth": 16,
+  "cellHeight": 48,
+  "originX": 8,
+  "originY": 48,
+  "variants": [
+    {
+      "shape": "top_edge",
+      "col": 0,
+      "row": 4
+    },
+    {
+      "shape": "top_edge",
+      "col": 1,
+      "row": 4
+    },
+    {
+      "shape": "top_edge",
+      "col": 2,
+      "row": 4
+    },
+    {
+      "shape": "top_edge",
+      "col": 3,
+      "row": 4
+    }
+  ]
+}

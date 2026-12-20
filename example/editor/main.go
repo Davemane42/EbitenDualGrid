@@ -2,30 +2,38 @@ package main
 
 import (
 	"fmt"
-	"image"
 	"image/color"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 
 	dualgrid "github.com/davemane42/EbitenDualGrid"
+	ebitenrender "github.com/davemane42/EbitenDualGrid/ebiten"
+	"github.com/davemane42/EbitenDualGrid/example/internal/camera"
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
-	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+const (
+	hotbarSlotWidth   = 44
+	hotbarSlotHeight  = 48
+	hotbarPreviewSize = 32
+	hotbarBottomGap   = 8
+	tileSize          = 16
 )
 
 var (
-	showCorners  bool
-	showGrid     bool
-	showTextures bool
+	showCorners   bool
+	showGrid      bool
+	showWorldGrid bool
+	showTextures  bool
 
-	selectedMaterial int
-	materialsColors  []color.Color
+	selectedMaterial    int
+	materialsColors     []color.Color
+	hotbarPreviewShapes = map[int]dualgrid.Shape{}
 
-	tileSize = 16
+	voidColor = color.RGBA{R: 24, G: 20, B: 37, A: 255}
 
 	currentMode    Mode
 	currentModeIdx int
@@ -37,18 +45,30 @@ var (
 )
 
 type Game struct {
-	DualGrid dualgrid.DualGrid
-	Camera   Camera
+	DualGrid *dualgrid.DualGrid
+	Renderer *ebitenrender.Renderer
+	Camera   camera.Camera
 }
 
 func (g *Game) switchMode(mode Mode) {
 	currentMode = mode
 	selectedMaterial = 0
-	g.DualGrid = mode.Setup()
+	hotbarPreviewShapes = map[int]dualgrid.Shape{}
+	g.setGrid(mode.Setup(), true)
+}
+
+func (g *Game) setGrid(dg *dualgrid.DualGrid, center bool) {
+	if g.Renderer != nil {
+		g.Renderer.Close()
+	}
+	g.DualGrid = dg
+	g.Renderer = ebitenrender.NewRenderer(dg)
 	gridW := (g.DualGrid.WorldGrid.Width + 1) * g.DualGrid.TileSize
 	gridH := (g.DualGrid.WorldGrid.Height + 1) * g.DualGrid.TileSize
-
-	g.Camera.LookAt(float64(gridW/2), float64(gridH/2))
+	g.Camera.SetWorldSize(gridW, gridH)
+	if center {
+		g.Camera.LookAt(float64(gridW/2), float64(gridH/2))
+	}
 }
 
 func (g *Game) Update() error {
@@ -80,17 +100,11 @@ func (g *Game) Update() error {
 		g.switchMode(modes[currentModeIdx])
 	}
 
-	if _, y := ebiten.Wheel(); y != 0 {
-		if y > 0 {
-			selectedMaterial = (selectedMaterial + 1) % len(g.DualGrid.Layers)
-		} else {
-			selectedMaterial--
-			if selectedMaterial < 0 {
-				selectedMaterial = len(g.DualGrid.Layers) - 1
-			}
-		}
-	}
-	for i, key := range []ebiten.Key{ebiten.Key1, ebiten.Key2, ebiten.Key3, ebiten.Key4, ebiten.Key5, ebiten.Key6, ebiten.Key7, ebiten.Key8, ebiten.Key9} {
+	for i, key := range []ebiten.Key{
+		ebiten.Key1, ebiten.Key2, ebiten.Key3,
+		ebiten.Key4, ebiten.Key5, ebiten.Key6,
+		ebiten.Key7, ebiten.Key8, ebiten.Key9,
+	} {
 		if i < len(g.DualGrid.Layers) && inpututil.IsKeyJustPressed(key) {
 			selectedMaterial = i
 		}
@@ -101,6 +115,9 @@ func (g *Game) Update() error {
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyG) {
 		showGrid = !showGrid
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyW) {
+		showWorldGrid = !showWorldGrid
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyM) {
 		showTextures = !showTextures
@@ -126,137 +143,35 @@ func (g *Game) Update() error {
 		} else if loaded, err := dualgrid.Unmarshal(data); err != nil {
 			log.Println("load failed:", err)
 		} else {
-			// The loaded grid has empty materials; reuse textures by name.
-			for i, mat := range loaded.Layers {
-				if existing, ok := g.DualGrid.GetMaterial(mat.Name); ok {
-					loaded.Layers[i] = existing
-				}
+			if err := restoreMaterials(loaded, g.DualGrid); err != nil {
+				log.Println("load failed:", err)
+			} else {
+				g.setGrid(loaded, false)
+				log.Println("grid loaded from", filename)
 			}
-			g.DualGrid = *loaded
-			log.Println("grid loaded from", filename)
 		}
 	}
 
 	return nil
 }
 
-func (g *Game) Draw(screen *ebiten.Image) {
-	screen.Fill(color.RGBA{24, 20, 37, 255})
-	viewLeft, viewTop := g.Camera.ScreenToWorld(0, 0)
-	viewRight, viewBottom := g.Camera.ScreenToWorld(screen.Bounds().Dx(), screen.Bounds().Dy())
-	worldView := image.Rect(
-		int(math.Floor(viewLeft)),
-		int(math.Floor(viewTop)),
-		int(math.Ceil(viewRight)),
-		int(math.Ceil(viewBottom)),
-	)
-	opts := &ebiten.DrawImageOptions{}
-	g.Camera.ApplyTransforms(opts, 0, 0)
-	g.DualGrid.DrawTo(screen, worldView, opts)
-
-	if showGrid {
-		g.DualGrid.DrawDebugTo(screen, worldView, opts)
+func restoreMaterials(loaded, current *dualgrid.DualGrid) error {
+	if len(loaded.Layers) != len(current.Layers) {
+		return fmt.Errorf("saved grid has %d materials, current mode has %d", len(loaded.Layers), len(current.Layers))
 	}
-	if showCorners {
-		halfTile := g.DualGrid.TileSize / 2
-		co := 2 * float32(g.Camera.Scale)
-		for x := range g.DualGrid.WorldGrid.Width + 1 {
-			xPos := float64(halfTile + x*g.DualGrid.TileSize)
-			for y := range g.DualGrid.WorldGrid.Height + 1 {
-				yPos := float64(halfTile + y*g.DualGrid.TileSize)
-				sx, sy := g.Camera.WorldToScreen(xPos, yPos)
-				tl := g.DualGrid.DefaultMaterial
-				tr, bl, br := tl, tl, tl
-
-				if x >= 1 && y >= 1 {
-					tl = g.DualGrid.GetCell(x-1, y-1)
-				}
-				if x < g.DualGrid.WorldGrid.Width && y >= 1 {
-					tr = g.DualGrid.GetCell(x, y-1)
-				}
-				if x >= 1 && y < g.DualGrid.WorldGrid.Height {
-					bl = g.DualGrid.GetCell(x-1, y)
-				}
-				if x < g.DualGrid.WorldGrid.Width && y < g.DualGrid.WorldGrid.Height {
-					br = g.DualGrid.GetCell(x, y)
-				}
-
-				vector.DrawFilledCircle(screen, float32(sx)-co, float32(sy)-co, 1, materialsColors[tl], false)
-				vector.DrawFilledCircle(screen, float32(sx)+co, float32(sy)-co, 1, materialsColors[tr], false)
-				vector.DrawFilledCircle(screen, float32(sx)-co, float32(sy)+co, 1, materialsColors[bl], false)
-				vector.DrawFilledCircle(screen, float32(sx)+co, float32(sy)+co, 1, materialsColors[br], false)
-			}
+	for i, layer := range loaded.Layers {
+		if layer.Name == "" {
+			// Saves made before materials were named used the current layer order.
+			loaded.Layers[i] = current.Layers[i]
+			continue
 		}
+		material, ok := current.GetMaterial(layer.Name)
+		if !ok {
+			return fmt.Errorf("material %q is not available in the current mode", layer.Name)
+		}
+		loaded.Layers[i] = material
 	}
-
-	if showTextures {
-		var textureWidth int
-		textureHeight := 1
-		for _, mat := range g.DualGrid.Layers {
-			textureWidth = max(textureWidth, mat.TileCount*(mat.Width+1))
-			textureHeight += mat.Height + 1
-		}
-		vector.DrawFilledRect(
-			screen,
-			0,
-			0,
-			float32(textureWidth),
-			float32(textureHeight),
-			color.White,
-			false,
-		)
-		yPos := 1
-		opts := &ebiten.DrawImageOptions{}
-		for _, mat := range g.DualGrid.Layers {
-			for x := range mat.TileCount {
-				xPos := x * (mat.Width + 1)
-				opts.GeoM.Reset()
-				opts.GeoM.Translate(float64(xPos), float64(yPos))
-				vector.DrawFilledRect(
-					screen,
-					float32(xPos),
-					float32(yPos),
-					float32(mat.Width),
-					float32(mat.Height),
-					color.Black,
-					false,
-				)
-				source := mat.Texture.SubImage(image.Rect(
-					x*mat.Width,
-					0,
-					(x+1)*mat.Width,
-					mat.Height,
-				)).(*ebiten.Image)
-				screen.DrawImage(source, opts)
-			}
-			yPos += mat.Height + 1
-		}
-	}
-
-	selectedMat := g.DualGrid.Layers[selectedMaterial]
-	yPos := screen.Bounds().Dy() - selectedMat.Height - 1
-	vector.StrokeRect(
-		screen,
-		1,
-		float32(yPos),
-		float32(selectedMat.Width)+1,
-		float32(selectedMat.Height)+1,
-		1,
-		materialsColors[selectedMaterial],
-		false,
-	)
-	opts = &ebiten.DrawImageOptions{}
-	opts.GeoM.Translate(1, float64(yPos))
-	preview := selectedMat.Texture.SubImage(image.Rect(
-		15*selectedMat.Width,
-		0,
-		16*selectedMat.Width,
-		selectedMat.Height,
-	)).(*ebiten.Image)
-	screen.DrawImage(preview, opts)
-
-	modeText := "Mode: " + currentMode.GetName() + " [Tab]"
-	ebitenutil.DebugPrintAt(screen, modeText, screen.Bounds().Dx()-len(modeText)*6-8, screen.Bounds().Dy()-12-8)
+	return nil
 }
 
 func (g *Game) Layout(outsideWidth, outsideHeight int) (screenWidth, screenHeight int) {
@@ -270,23 +185,23 @@ func main() {
 	worldWidth := 30 * tileSize
 	worldHeight := 20 * tileSize
 
-	game := &Game{Camera: NewCamera(2.0, worldWidth, worldHeight)}
+	game := &Game{Camera: camera.New(2.0, worldWidth, worldHeight)}
 	game.switchMode(modes[0])
 
 	fmt.Print("EbitenDualGrid Info:\n",
-		"  Tab              Switch between Dungeon and Nature mode\n",
-		"  1-9              Select material by number\n",
-		"  MouseWheel       Scroll through available materials\n",
-		"  Left Click       Place selected material\n",
-		"  Right Click      Erase (place default material)\n",
-		"  Middle Mouse     Pan around\n",
-		"  PageUp/PageDown  Zoom in/out\n",
-		"  R                Reset grid with selected material as default\n",
-		"  S                Save grid to grid.bin\n",
-		"  L                Load grid from grid.bin\n",
-		"  G                Display the grid and chunk borders\n",
-		"  C                Display the grid true values\n",
-		"  M                Display the computed materials\n",
+		"  Switch mode      [Tab]\n",
+		"  Select material  [1-9]\n",
+		"  Place material   [Left Click]\n",
+		"  Erase            [Right Click]\n",
+		"  Pan              [Middle Mouse]\n",
+		"  Zoom             [Mouse Wheel]\n",
+		"  Reset            [R]\n",
+		"  Save             [S]\n",
+		"  Load             [L]\n",
+		"  Grid/chunks      [G]\n",
+		"  World grid       [W]\n",
+		"  Corner values    [C]\n",
+		"  Materials        [M]\n",
 	)
 
 	ebiten.SetWindowSize(worldWidth*2, worldHeight*2)

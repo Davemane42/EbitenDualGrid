@@ -130,17 +130,46 @@ func (v VariantMap) sourceVariants() []Variant {
 	return variants
 }
 
-// canonicalSourceOrder maps bitmask values to positions in the 4x4 source sheet.
-var canonicalSourceOrder = [16]int{2, 5, 11, 3, 9, 7, 15, 14, 4, 12, 13, 10, 0, 1, 6, 8}
+// canonicalSourceOrder maps positions in the 4x4 source sheet to their shapes.
+var canonicalSourceOrder = [16]Shape{
+	MaskOuterBL,
+	MaskRightEdge,
+	MaskInnerBL,
+	MaskBottomEdge,
+	MaskDiagonalTLBR,
+	MaskInnerBR,
+	MaskFull,
+	MaskInnerTL,
+	MaskOuterTR,
+	MaskTopEdge,
+	MaskInnerTR,
+	MaskLeftEdge,
+	MaskNone,
+	MaskOuterBR,
+	MaskDiagonalBLTR,
+	MaskOuterTL,
+}
+
+// ParseShape resolves a stable lowercase shape name such as "right_edge".
+func ParseShape(name string) (Shape, bool) {
+	for index := range 16 {
+		shape := Shape(index)
+		if shape.String() == name {
+			return shape, true
+		}
+	}
+	return 0, false
+}
 
 // SourceCell returns the canonical source cell for shape.
 // Invalid shapes return (-1, -1).
 func SourceCell(shape Shape) (col, row int) {
-	if int(shape) >= len(canonicalSourceOrder) {
-		return -1, -1
+	for index, sourceShape := range canonicalSourceOrder {
+		if sourceShape == shape {
+			return index % 4, index / 4
+		}
 	}
-	index := canonicalSourceOrder[shape]
-	return index % 4, index / 4
+	return -1, -1
 }
 
 // ShapeFromSourceCell resolves a canonical 4x4 source cell to its shape.
@@ -148,11 +177,5 @@ func ShapeFromSourceCell(col, row int) (Shape, bool) {
 	if col < 0 || col >= 4 || row < 0 || row >= 4 {
 		return 0, false
 	}
-	index := row*4 + col
-	for shape, sourceIndex := range canonicalSourceOrder {
-		if sourceIndex == index {
-			return Shape(shape), true
-		}
-	}
-	return 0, false
+	return canonicalSourceOrder[row*4+col], true
 }
